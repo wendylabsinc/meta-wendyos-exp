@@ -1,0 +1,7 @@
+# Minimal boot + root for Raspberry Pi targets
+# Boot is FAT, root is ext4, dd'able .wic
+
+part boot --source bootimg-partition --ondisk mmcblk0 --align 4 --active --label boot --fstype=vfat --size 100
+part /    --source rootfs           --ondisk mmcblk0 --align 4 --fstype=ext4 --label root
+
+bootloader --ptable msdos

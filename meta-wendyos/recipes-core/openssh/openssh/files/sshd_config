@@ -1,0 +1,11 @@
+Port 22
+
+Protocol 2
+
+PasswordAuthentication yes
+
+PermitRootLogin no
+
+UseDNS no
+
+Subsystem sftp /usr/lib/ssh/sftp-server

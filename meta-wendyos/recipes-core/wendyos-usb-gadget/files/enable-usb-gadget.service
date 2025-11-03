@@ -1,0 +1,13 @@
+[Unit]
+Description=Configure USB Gadget (ECM/RNDIS) if UDC present
+After=network-pre.target sys-kernel-config.mount
+DefaultDependencies=no
+Before=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/usb-gadget-setup
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

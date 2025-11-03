@@ -1,0 +1,16 @@
+[Unit]
+Description=Wendy Agent container
+After=network-online.target containerd.service
+Requires=containerd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/bin/install -d /var/lib/wendy-agent
+ExecStart=/usr/libexec/wendy/run-wendy-agent-container.sh
+ExecStop=-/usr/bin/nerdctl stop wendy-agent
+ExecStopPost=-/usr/bin/nerdctl rm -f wendy-agent
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

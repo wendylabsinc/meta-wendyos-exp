@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package agent;
+
+option go_package = "github.com/wendylabsinc/wendyos/tools/api/agentpb";
+
+message AppSpec {
+  string app_id = 1;
+  string image = 2;
+  repeated string args = 3;
+  map<string, string> env = 4;
+}
+
+message DeployAppRequest {
+  AppSpec spec = 1;
+  bool force_restart = 2;
+}
+
+message DeployAppResponse {
+  string app_id = 1;
+  string status = 2;
+}
+
+message AppState {
+  string app_id = 1;
+  string container_id = 2;
+  string image = 3;
+  string status = 4;
+}
+
+message GetAppsRequest {}
+
+message GetAppsResponse {
+  repeated AppState apps = 1;
+}
+
+message ControlAppRequest {
+  string app_id = 1;
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_STOP = 1;
+    ACTION_RESTART = 2;
+    ACTION_DELETE = 3;
+  }
+  Action action = 2;
+}
+
+message ControlAppResponse {
+  string app_id = 1;
+  string status = 2;
+}
+
+message UpdateHostnameRequest {
+  string hostname = 1;
+}
+
+message UpdateHostnameResponse {
+  string hostname = 1;
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  string version = 1;
+  string hostname = 2;
+}
+
+service WendyAgent {
+  rpc DeployApp(DeployAppRequest) returns (DeployAppResponse);
+  rpc GetApps(GetAppsRequest) returns (GetAppsResponse);
+  rpc ControlApp(ControlAppRequest) returns (ControlAppResponse);
+  rpc UpdateHostname(UpdateHostnameRequest) returns (UpdateHostnameResponse);
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+}
