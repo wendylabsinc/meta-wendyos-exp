@@ -340,7 +340,7 @@ func runFlashScript(ctx context.Context, cmd *cobra.Command, script string) erro
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Running Jetson flash helper: %s\n", full)
 	flash := exec.CommandContext(ctx, "bash", full)
-	flash.Dir = filepath.Join(projectRoot(), outDirName)
+	flash.Dir = projectRoot()
 	flash.Stdout = cmd.OutOrStdout()
 	flash.Stderr = cmd.ErrOrStderr()
 	return flash.Run()
