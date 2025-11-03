@@ -134,14 +134,14 @@ func deviceListItems() []listItem {
 			ID:          "pi0w2",
 			Name:        "Raspberry Pi Zero 2 W",
 			Description: "64-bit WendyOS image for Pi Zero 2 W",
-			ImagePath:   "wendyos-pi0w2.img.gz",
+			ImagePath:   "wendyos-image-raspberrypi0-2w-64.rootfs.wic.gz",
 			FlashMethod: "dd",
 		},
 		{
 			ID:          "pi5",
 			Name:        "Raspberry Pi 5",
 			Description: "Optimized WendyOS image for Pi 5",
-			ImagePath:   "wendyos-pi5.img.gz",
+			ImagePath:   "wendyos-image-raspberrypi5.rootfs.wic.gz",
 			FlashMethod: "dd",
 		},
 		{
@@ -304,8 +304,15 @@ func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevic
 		return err
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "Syncing filesystem...")
-	syncCmd := exec.CommandContext(ctx, "sync")
-	return syncCmd.Run()
+	if err := exec.CommandContext(ctx, "sync").Run(); err != nil {
+		return err
+	}
+
+	if err := ejectDrive(ctx, cmd, targetDevice); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to eject drive: %v\n", err)
+	}
+
+	return nil
 }
 
 func runFlashScript(ctx context.Context, cmd *cobra.Command, script string) error {
@@ -322,6 +329,22 @@ func runFlashScript(ctx context.Context, cmd *cobra.Command, script string) erro
 	flash.Stdout = cmd.OutOrStdout()
 	flash.Stderr = cmd.ErrOrStderr()
 	return flash.Run()
+}
+
+func ejectDrive(ctx context.Context, cmd *cobra.Command, drive string) error {
+	switch runtime.GOOS {
+	case "darwin":
+		return exec.CommandContext(ctx, "sudo", "diskutil", "eject", drive).Run()
+	case "linux":
+		// Try udisksctl first, fallback to eject
+		if err := exec.CommandContext(ctx, "sudo", "udisksctl", "power-off", "-b", drive).Run(); err == nil {
+			return nil
+		}
+		return exec.CommandContext(ctx, "sudo", "eject", drive).Run()
+	default:
+		fmt.Fprintf(cmd.OutOrStdout(), "Please safely remove %s manually.\n", drive)
+		return nil
+	}
 }
 
 // ---------- Bubble Tea helpers ----------
@@ -502,34 +525,6 @@ func drain(r io.Reader) {
 }
 
 // ---------- Helpers ----------
-
-func uncompressedSize(path string) (int64, error) {
-	if strings.HasSuffix(path, ".gz") {
-		cmd := exec.Command("gzip", "-l", path)
-		out, err := cmd.Output()
-		if err != nil {
-			return 0, fmt.Errorf("gzip -l failed: %w", err)
-		}
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		if len(lines) < 2 {
-			return 0, errors.New("unexpected gzip -l output")
-		}
-		fields := strings.Fields(lines[1])
-		if len(fields) < 2 {
-			return 0, errors.New("unexpected gzip -l output")
-		}
-		value, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil {
-			return 0, err
-		}
-		return value, nil
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, err
-	}
-	return info.Size(), nil
-}
 
 func projectRoot() string {
 	if env := os.Getenv("WENDY_REPO_ROOT"); env != "" {
