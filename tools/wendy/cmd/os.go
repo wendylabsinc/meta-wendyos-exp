@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -263,6 +264,9 @@ func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevic
 	if _, err := os.Stat(fullPath); err != nil {
 		return fmt.Errorf("image not found: %s", fullPath)
 	}
+	if err := prepareDrive(ctx, cmd, targetDevice); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to prepare drive %s (%v)\n", targetDevice, err)
+	}
 	total, err := uncompressedSize(fullPath)
 	if err != nil {
 		return err
@@ -275,7 +279,7 @@ func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevic
 		execCmd = exec.CommandContext(ctx, "bash", "-lc", fmt.Sprintf("%s if=%s", ddCmd, shellQuote(fullPath)))
 	}
 
-	stderr, err := execCmd.StderrPipe()
+	stderrPipe, err := execCmd.StderrPipe()
 	if err != nil {
 		return err
 	}
@@ -287,6 +291,9 @@ func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevic
 	if err := execCmd.Start(); err != nil {
 		return err
 	}
+
+	var stderrBuf bytes.Buffer
+	stderr := io.TeeReader(stderrPipe, &stderrBuf)
 
 	updateCh := make(chan tea.Msg)
 	go readDDOutput(stderr, updateCh, total)
@@ -301,6 +308,10 @@ func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevic
 	}
 
 	if err := execCmd.Wait(); err != nil {
+		msg := strings.TrimSpace(stderrBuf.String())
+		if msg != "" {
+			return fmt.Errorf("%v: %s", err, msg)
+		}
 		return err
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "Syncing filesystem...")
@@ -329,6 +340,20 @@ func runFlashScript(ctx context.Context, cmd *cobra.Command, script string) erro
 	flash.Stdout = cmd.OutOrStdout()
 	flash.Stderr = cmd.ErrOrStderr()
 	return flash.Run()
+}
+
+func prepareDrive(ctx context.Context, cmd *cobra.Command, drive string) error {
+	switch runtime.GOOS {
+	case "darwin":
+		return exec.CommandContext(ctx, "sudo", "diskutil", "unmountDisk", drive).Run()
+	case "linux":
+		if err := exec.CommandContext(ctx, "sudo", "umount", drive).Run(); err == nil {
+			return nil
+		}
+		return exec.CommandContext(ctx, "sudo", "umount", drive+"*").Run()
+	default:
+		return nil
+	}
 }
 
 func ejectDrive(ctx context.Context, cmd *cobra.Command, drive string) error {
