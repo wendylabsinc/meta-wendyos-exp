@@ -27,6 +27,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVarP(&flagVerbose, "verbose", "v", false, "enable verbose logging")
 
 	rootCmd.AddCommand(newOSCommand())
+	rootCmd.AddCommand(newDisksCommand())
 	rootCmd.AddCommand(newDevicesCommand())
 	rootCmd.AddCommand(newAppsCommand())
 	rootCmd.AddCommand(newHostnameCommand())

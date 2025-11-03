@@ -2,15 +2,9 @@ package cmd
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"github.com/charmbracelet/bubbles/list"
-	"github.com/charmbracelet/bubbles/progress"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
-	"github.com/spf13/cobra"
 	"io"
 	"os"
 	"os/exec"
@@ -18,6 +12,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/charmbracelet/bubbles/list"
+	"github.com/charmbracelet/bubbles/progress"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/spf13/cobra"
 )
 
 const (
@@ -29,7 +29,7 @@ type deviceSpec struct {
 	Name        string
 	Description string
 	ImagePath   string
-	FlashMethod string // "dd" or "script"
+	FlashMethod string
 	ScriptPath  string
 }
 
@@ -44,7 +44,10 @@ func newOSCommand() *cobra.Command {
 
 func newOSInstallCommand() *cobra.Command {
 	var (
-		rebuild bool
+		rebuild   bool
+		deviceID  string
+		imagePath string
+		diskPath  string
 	)
 
 	c := &cobra.Command{
@@ -52,7 +55,8 @@ func newOSInstallCommand() *cobra.Command {
 		Short: "Interactively build and flash a WendyOS image",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			dev, err := pickDevice(cmd)
+
+			dev, err := selectDevice(cmd, deviceID)
 			if err != nil {
 				return err
 			}
@@ -60,23 +64,24 @@ func newOSInstallCommand() *cobra.Command {
 				return errors.New("no device selected")
 			}
 
-			if err := ensureImage(ctx, cmd, dev, rebuild); err != nil {
+			resolvedImage, err := resolveImage(ctx, cmd, dev, rebuild, imagePath)
+			if err != nil {
 				return err
 			}
 
 			switch dev.FlashMethod {
 			case "dd":
+				if runtime.GOOS == "windows" {
+					return errors.New("USB flashing via dd is not supported on Windows")
+				}
 				if err := requireSudo(cmd); err != nil {
 					return err
 				}
-				drive, err := pickDrive(cmd)
+				targetDrive, err := resolveDrive(cmd, diskPath)
 				if err != nil {
 					return err
 				}
-				if drive == nil {
-					return errors.New("no drive selected")
-				}
-				return flashWithDD(ctx, cmd, dev.ImagePath, drive.Path)
+				return flashWithDD(ctx, cmd, resolvedImage, targetDrive.Path)
 			case "script":
 				return runFlashScript(ctx, cmd, dev.ScriptPath)
 			default:
@@ -84,12 +89,24 @@ func newOSInstallCommand() *cobra.Command {
 			}
 		},
 	}
+
 	c.Flags().BoolVar(&rebuild, "rebuild", false, "force rebuild even if cached artifact exists")
+	c.Flags().StringVar(&deviceID, "device", "", "device ID (pi0w2|pi5|orin-nano)")
+	c.Flags().StringVar(&imagePath, "image", "", "override image path to flash")
+	c.Flags().StringVar(&diskPath, "disk", "", "target disk (non-interactive)")
 	return c
 }
 
-func pickDevice(cmd *cobra.Command) (*deviceSpec, error) {
+func selectDevice(cmd *cobra.Command, deviceID string) (*deviceSpec, error) {
 	items := deviceListItems()
+	if deviceID != "" {
+		for _, it := range items {
+			if it.spec != nil && it.spec.ID == deviceID {
+				return it.spec, nil
+			}
+		}
+		return nil, fmt.Errorf("unknown device ID %q", deviceID)
+	}
 	model := newSelectionModel("Select target device", items)
 	if err := runBubbleTea(cmd, model); err != nil {
 		return nil, err
@@ -137,7 +154,8 @@ func deviceListItems() []listItem {
 		},
 	}
 	items := make([]listItem, 0, len(devs))
-	for _, d := range devs {
+	for i := range devs {
+		d := devs[i]
 		status := "not built"
 		if checkExists(d.ImagePath) {
 			status = "cached"
@@ -145,21 +163,37 @@ func deviceListItems() []listItem {
 		items = append(items, listItem{
 			title:       fmt.Sprintf("%s (%s)", d.Name, d.ID),
 			description: fmt.Sprintf("%s — %s", d.Description, status),
-			spec:        &d,
+			spec:        &devs[i],
 		})
 	}
 	return items
 }
 
-func ensureImage(ctx context.Context, cmd *cobra.Command, dev *deviceSpec, rebuild bool) error {
+func resolveImage(ctx context.Context, cmd *cobra.Command, dev *deviceSpec, rebuild bool, override string) (string, error) {
+	if override != "" {
+		path := override
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(projectRoot(), path)
+		}
+		if _, err := os.Stat(path); err != nil {
+			return "", fmt.Errorf("image %s not found: %w", path, err)
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Using provided image: %s\n", path)
+		return path, nil
+	}
 	outPath := filepath.Join(projectRoot(), outDirName, dev.ImagePath)
-	_, err := os.Stat(outPath)
-	if err == nil && !rebuild {
+	if _, err := os.Stat(outPath); err == nil && !rebuild {
 		fmt.Fprintf(cmd.OutOrStdout(), "Using cached image: %s\n", outPath)
-		return nil
+		return outPath, nil
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Building WendyOS for %s...\n", dev.Name)
-	return runMake(ctx, cmd, dev.ID)
+	if err := runMake(ctx, cmd, dev.ID); err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(outPath); err != nil {
+		return "", fmt.Errorf("expected image at %s after build", outPath)
+	}
+	return outPath, nil
 }
 
 func runMake(ctx context.Context, cmd *cobra.Command, deviceID string) error {
@@ -170,13 +204,15 @@ func runMake(ctx context.Context, cmd *cobra.Command, deviceID string) error {
 	return makeCmd.Run()
 }
 
-type drive struct {
-	Path string
-	Info string
-}
-
-func pickDrive(cmd *cobra.Command) (*drive, error) {
-	drives, err := discoverDrives(cmd.Context())
+func resolveDrive(cmd *cobra.Command, override string) (*drive, error) {
+	if override != "" {
+		if _, err := os.Stat(override); err != nil {
+			return nil, fmt.Errorf("disk %s not accessible: %w", override, err)
+		}
+		return &drive{Path: override, Info: "(provided)"}, nil
+	}
+	ctx := cmd.Context()
+	drives, err := discoverDrives(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -184,11 +220,12 @@ func pickDrive(cmd *cobra.Command) (*drive, error) {
 		return nil, errors.New("no removable drives detected")
 	}
 	items := make([]listItem, 0, len(drives))
-	for _, d := range drives {
+	for i := range drives {
+		d := drives[i]
 		items = append(items, listItem{
 			title:       d.Path,
 			description: d.Info,
-			drive:       &d,
+			drive:       &drives[i],
 		})
 	}
 	model := newSelectionModel("Select target drive (all data will be erased)", items)
@@ -204,85 +241,25 @@ func pickDrive(cmd *cobra.Command) (*drive, error) {
 	return items[model.choice].drive, nil
 }
 
-func discoverDrives(ctx context.Context) ([]drive, error) {
-	switch runtime.GOOS {
-	case "darwin":
-		return discoverDrivesMac(ctx)
-	case "linux":
-		return discoverDrivesLinux(ctx)
-	default:
-		return nil, fmt.Errorf("drive discovery not implemented for %s", runtime.GOOS)
-	}
-}
-
-func discoverDrivesLinux(ctx context.Context) ([]drive, error) {
-	cmd := exec.CommandContext(ctx, "lsblk", "-d", "-n", "-o", "NAME,SIZE,RM,MODEL", "-e", "7,11")
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("lsblk failed: %w", err)
-	}
-	var drives []drive
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) < 3 {
-			continue
-		}
-		name, size, removable := fields[0], fields[1], fields[2]
-		model := ""
-		if len(fields) > 3 {
-			model = fields[3]
-		}
-		if removable != "1" {
-			continue
-		}
-		drives = append(drives, drive{
-			Path: fmt.Sprintf("/dev/%s", name),
-			Info: fmt.Sprintf("%s %s", size, model),
-		})
-	}
-	return drives, nil
-}
-
-func discoverDrivesMac(ctx context.Context) ([]drive, error) {
-	cmd := exec.CommandContext(ctx, "diskutil", "list")
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("diskutil list failed: %w", err)
-	}
-	var drives []drive
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "/dev/disk") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		path := fields[0]
-		drives = append(drives, drive{
-			Path: path,
-			Info: strings.TrimSpace(strings.TrimPrefix(line, path)),
-		})
-	}
-	return drives, nil
-}
-
 func requireSudo(cmd *cobra.Command) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	if os.Geteuid() == 0 {
 		return nil
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "Requesting sudo privileges for device flashing...")
-	ask := exec.Command("sudo", "-v")
-	ask.Stdout = cmd.OutOrStdout()
-	ask.Stderr = cmd.ErrOrStderr()
-	return ask.Run()
+	sudo := exec.Command("sudo", "-v")
+	sudo.Stdout = cmd.OutOrStdout()
+	sudo.Stderr = cmd.ErrOrStderr()
+	return sudo.Run()
 }
 
 func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevice string) error {
-	fullPath := filepath.Join(projectRoot(), outDirName, imagePath)
+	fullPath := imagePath
+	if !filepath.IsAbs(fullPath) {
+		fullPath = filepath.Join(projectRoot(), outDirName, imagePath)
+	}
 	if _, err := os.Stat(fullPath); err != nil {
 		return fmt.Errorf("image not found: %s", fullPath)
 	}
@@ -290,14 +267,12 @@ func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevic
 	if err != nil {
 		return err
 	}
-	ddCmd := fmt.Sprintf("sudo dd of=%s bs=4M conv=fsync status=progress", quote(targetDevice))
+	ddCmd := fmt.Sprintf("sudo dd of=%s bs=4M conv=fsync status=progress", shellQuote(targetDevice))
 	var execCmd *exec.Cmd
-	if strings.HasSuffix(imagePath, ".gz") {
-		cmdLine := fmt.Sprintf("gzip -dc %s | %s", quote(fullPath), ddCmd)
-		execCmd = exec.CommandContext(ctx, "bash", "-lc", cmdLine)
+	if strings.HasSuffix(fullPath, ".gz") {
+		execCmd = exec.CommandContext(ctx, "bash", "-lc", fmt.Sprintf("gzip -dc %s | %s", shellQuote(fullPath), ddCmd))
 	} else {
-		cmdLine := fmt.Sprintf("%s if=%s", ddCmd, quote(fullPath))
-		execCmd = exec.CommandContext(ctx, "bash", "-lc", cmdLine)
+		execCmd = exec.CommandContext(ctx, "bash", "-lc", fmt.Sprintf("%s if=%s", ddCmd, shellQuote(fullPath)))
 	}
 
 	stderr, err := execCmd.StderrPipe()
@@ -315,7 +290,7 @@ func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevic
 
 	updateCh := make(chan tea.Msg)
 	go readDDOutput(stderr, updateCh, total)
-	go drain(stdout) // dd writes progress to stderr, but also prints summary to stdout
+	go drain(stdout)
 
 	model := newFlashModel(total, updateCh)
 	if err := runBubbleTea(cmd, model); err != nil {
@@ -334,7 +309,10 @@ func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevic
 }
 
 func runFlashScript(ctx context.Context, cmd *cobra.Command, script string) error {
-	full := filepath.Join(projectRoot(), outDirName, script)
+	full := script
+	if !filepath.IsAbs(full) {
+		full = filepath.Join(projectRoot(), outDirName, script)
+	}
 	if _, err := os.Stat(full); err != nil {
 		return fmt.Errorf("flash script not found: %s", full)
 	}
@@ -344,28 +322,6 @@ func runFlashScript(ctx context.Context, cmd *cobra.Command, script string) erro
 	flash.Stdout = cmd.OutOrStdout()
 	flash.Stderr = cmd.ErrOrStderr()
 	return flash.Run()
-}
-
-func projectRoot() string {
-	if env := os.Getenv("WENDY_REPO_ROOT"); env != "" {
-		return env
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return "."
-	}
-	path := cwd
-	for i := 0; i < 6; i++ {
-		if info, err := os.Stat(filepath.Join(path, "Makefile")); err == nil && !info.IsDir() {
-			return path
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			break
-		}
-		path = parent
-	}
-	return cwd
 }
 
 // ---------- Bubble Tea helpers ----------
@@ -395,15 +351,10 @@ func newSelectionModel(title string, items []listItem) *selectionModel {
 	for _, it := range items {
 		m.InsertItem(len(m.Items()), it)
 	}
-	return &selectionModel{
-		list:   m,
-		choice: -1,
-	}
+	return &selectionModel{list: m, choice: -1}
 }
 
-func (m *selectionModel) Init() tea.Cmd {
-	return nil
-}
+func (m *selectionModel) Init() tea.Cmd { return nil }
 
 func (m *selectionModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -438,8 +389,7 @@ func (m *selectionModel) View() string {
 
 func runBubbleTea(cmd *cobra.Command, model tea.Model) error {
 	program := tea.NewProgram(model)
-	_, err := program.Run()
-	if err != nil {
+	if _, err := program.Run(); err != nil {
 		return err
 	}
 	return nil
@@ -468,11 +418,7 @@ type flashModel struct {
 
 func newFlashModel(total int64, updates <-chan tea.Msg) *flashModel {
 	p := progress.New(progress.WithDefaultGradient())
-	return &flashModel{
-		total:    float64(total),
-		progress: p,
-		updates:  updates,
-	}
+	return &flashModel{total: float64(total), progress: p, updates: updates}
 }
 
 func (m *flashModel) Init() tea.Cmd {
@@ -497,7 +443,6 @@ func (m *flashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err = msg.err
 		return m, tea.Quit
 	case progressDoneMsg:
-		m.done = true
 		cmd := m.progress.SetPercent(1)
 		return m, tea.Batch(cmd, tea.Quit)
 	default:
@@ -506,16 +451,16 @@ func (m *flashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *flashModel) View() string {
-	builder := strings.Builder{}
-	builder.WriteString(lipgloss.NewStyle().Bold(true).Render("Flashing image...\n"))
+	var b strings.Builder
+	b.WriteString(lipgloss.NewStyle().Bold(true).Render("Flashing image...\n"))
 	if m.total > 0 {
-		builder.WriteString(fmt.Sprintf("Written %.2f / %.2f MiB\n", m.current/1024/1024, m.total/1024/1024))
+		b.WriteString(fmt.Sprintf("Written %.2f / %.2f MiB\n", m.current/1024/1024, m.total/1024/1024))
 	} else {
-		builder.WriteString(fmt.Sprintf("Written %.2f MiB\n", m.current/1024/1024))
+		b.WriteString(fmt.Sprintf("Written %.2f MiB\n", m.current/1024/1024))
 	}
-	builder.WriteString(m.progress.View())
-	builder.WriteString("\nPress Ctrl+C to cancel.")
-	return builder.String()
+	b.WriteString(m.progress.View())
+	b.WriteString("\nPress Ctrl+C to cancel.")
+	return b.String()
 }
 
 func waitForUpdate(ch <-chan tea.Msg) tea.Cmd {
@@ -540,8 +485,8 @@ func readDDOutput(r io.Reader, ch chan<- tea.Msg, total int64) {
 			ch <- progressMsg{bytesWritten: value}
 			continue
 		}
-		// lines like "1234567 bytes (12 MB, ...)"
-		if fields := strings.Fields(line); len(fields) > 0 {
+		fields := strings.Fields(line)
+		if len(fields) > 0 {
 			if v, err := strconv.ParseFloat(fields[0], 64); err == nil {
 				ch <- progressMsg{bytesWritten: v}
 			}
@@ -586,6 +531,28 @@ func uncompressedSize(path string) (int64, error) {
 	return info.Size(), nil
 }
 
-func quote(s string) string {
+func projectRoot() string {
+	if env := os.Getenv("WENDY_REPO_ROOT"); env != "" {
+		return env
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	path := cwd
+	for i := 0; i < 6; i++ {
+		if info, err := os.Stat(filepath.Join(path, "Makefile")); err == nil && !info.IsDir() {
+			return path
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			break
+		}
+		path = parent
+	}
+	return cwd
+}
+
+func shellQuote(s string) string {
 	return fmt.Sprintf("'%s'", strings.ReplaceAll(s, "'", "'\\''"))
 }

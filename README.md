@@ -26,11 +26,22 @@ Artifacts land in ./out and are in .gitignore.
 # Run directly from the repo (requires Go 1.21+)
 go run ./tools/wendy os install
 
-# Interactive installation with device selection and drive detection
-go run ./tools/wendy os install
-
 # Force rebuild before installing
 go run ./tools/wendy os install --rebuild
+
+# Non-interactive example (prebuilt image + known disk)
+go run ./tools/wendy os install \
+  --device pi5 --image ./out/wendyos-pi5.img.gz --disk /dev/sdX
+```
+
+During flashing on macOS/Linux the CLI requests `sudo` so `dd` can write raw blocks. Windows flashing is not supported because the workflow relies on Unix utilities.
+
+Supporting commands:
+
+```bash
+go run ./tools/wendy devices        # discover hosts via Avahi
+go run ./tools/wendy disks list     # removable disks
+go run ./tools/wendy disks list --all  # include internal disks
 ```
 
 The CLI tool provides:
@@ -74,6 +85,7 @@ From the repository root you can invoke the CLI without installing:
 ```bash
 go run ./tools/wendy help
 go run ./tools/wendy devices          # discover hosts via Avahi
+go run ./tools/wendy disks list       # list removable drives on the host
 go run ./tools/wendy apps list --agent wendyos-device.local:7443
 ```
 
