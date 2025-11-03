@@ -413,7 +413,10 @@ func (m *selectionModel) View() string {
 func runBubbleTea(cmd *cobra.Command, model tea.Model) error {
 	program := tea.NewProgram(model)
 	if _, err := program.Run(); err != nil {
-		return err
+		if errors.Is(err, tea.ErrProgramKilled) {
+			return fmt.Errorf("operation cancelled")
+		}
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: interactive mode failed (%v). Falling back to non-interactive output.\n", err)
 	}
 	return nil
 }
@@ -499,6 +502,7 @@ func waitForUpdate(ch <-chan tea.Msg) tea.Cmd {
 func readDDOutput(r io.Reader, ch chan<- tea.Msg, total int64) {
 	defer close(ch)
 	scanner := bufio.NewScanner(r)
+	scanner.Split(splitProgressLines)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -508,11 +512,8 @@ func readDDOutput(r io.Reader, ch chan<- tea.Msg, total int64) {
 			ch <- progressMsg{bytesWritten: value}
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) > 0 {
-			if v, err := strconv.ParseFloat(fields[0], 64); err == nil {
-				ch <- progressMsg{bytesWritten: v}
-			}
+		if value := parseLeadingNumber(line); value >= 0 {
+			ch <- progressMsg{bytesWritten: value}
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -525,6 +526,33 @@ func drain(r io.Reader) {
 }
 
 // ---------- Helpers ----------
+
+func splitProgressLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	for i, b := range data {
+		if b == '\n' || b == '\r' {
+			return i + 1, data[:i], nil
+		}
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
+func parseLeadingNumber(line string) float64 {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return -1
+	}
+	value, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return -1
+	}
+	return value
+}
 
 func projectRoot() string {
 	if env := os.Getenv("WENDY_REPO_ROOT"); env != "" {
