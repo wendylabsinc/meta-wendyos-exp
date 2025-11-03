@@ -20,17 +20,17 @@ Artifacts land in ./out and are in .gitignore.
 
 ## Flashing
 
-### Option 1: Using the CLI tool (Recommended)
+### Option 1: Using the Wendy Go CLI (Recommended)
 
 ```bash
-# Install the CLI tool (requires uv)
-make install-cli
+# Run directly from the repo (requires Go 1.21+)
+go run ./tools/wendy os install
 
 # Interactive installation with device selection and drive detection
-wendyos os install
+go run ./tools/wendy os install
 
 # Force rebuild before installing
-wendyos os install --rebuild
+go run ./tools/wendy os install --rebuild
 ```
 
 The CLI tool provides:
@@ -54,6 +54,31 @@ zcat out/wendyos-pi5.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progre
 # Follow prompts to enter USB recovery and flash.
 ```
 
+## Developer tooling
+
+The Go workspace rooted at `go.work` references three modules under `tools/`:
+
+- `wendy`: the Bubble Tea-powered desktop CLI.
+- `wendy-agent`: the gRPC service that runs on WendyOS and manages application containers via nerdctl.
+
+Build both binaries:
+
+```bash
+go work sync               # optional after checkout
+go build ./tools/wendy/...
+go build ./tools/wendy-agent/...
+```
+
+From the repository root you can invoke the CLI without installing:
+
+```bash
+go run ./tools/wendy help
+go run ./tools/wendy devices          # discover hosts via Avahi
+go run ./tools/wendy apps list --agent wendyos-device.local:7443
+```
+
+The agent is baked into the Yocto image via the `wendy-agent` recipe; it launches inside a privileged container at boot and exposes gRPC on port `7443`.
+
 ## Defaults (customizable)
 
 Hostname: `wendyos-device`
@@ -62,7 +87,7 @@ SSH user: `wendy`
 
 SSH password: `wendydarling`
 
-Services: openssh, avahi-daemon (so wendyos-device.local resolves), rsync, containerd + nerdctl, uv, Python 3.14, gRPC.
+Services: openssh, avahi-daemon (so wendyos-device.local resolves), rsync, containerd + nerdctl, uv, wendy-agent (gRPC), usb gadget (where hardware supports a UDC).
 
 USB gadget mode is enabled only when the hardware exposes a UDC (Pi Zero 2 W micro‑USB; Pi 5 USB‑C OTG; Jetson via XUDC).
 
