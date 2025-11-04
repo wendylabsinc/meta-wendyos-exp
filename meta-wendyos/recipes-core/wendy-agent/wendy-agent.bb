@@ -19,8 +19,6 @@ SYSTEMD_SERVICE:${PN} = "wendy-agent.service"
 
 S = "${WORKDIR}/src"
 
-do_unpack[noexec] = "1"
-
 do_patch[noexec] = "1"
 
 do_configure[noexec] = "1"
@@ -38,11 +36,20 @@ do_compile() {
         bbfatal "tooling directory ${srcdir} not found"
     fi
 
+    rm -rf "${S}"
     install -d "${S}"
     cp -rT "${srcdir}" "${S}"
 
+    apisrc="${TOPDIR}/../../../tools/api"
+    if [ ! -d "${apisrc}" ]; then
+        bbfatal "API module directory ${apisrc} not found"
+    fi
+    rm -rf "${WORKDIR}/api"
+    install -d "${WORKDIR}/api"
+    cp -rT "${apisrc}" "${WORKDIR}/api"
+
     cd "${S}"
-    go build -trimpath -o "${B}/wendy-agent" ./...
+    go build -trimpath -o "${B}/wendy-agent" .
 }
 
 do_install() {

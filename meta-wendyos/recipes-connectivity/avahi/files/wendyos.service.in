@@ -1,0 +1,11 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="yes">%h</name>
+  <service>
+    <type>_wendyos._tcp</type>
+    <port>7443</port>
+    <txt-record>role=wendy-agent</txt-record>
+    <txt-record>device=@MACHINE@</txt-record>
+  </service>
+</service-group>

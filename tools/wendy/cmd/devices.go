@@ -28,7 +28,7 @@ func newDevicesCommand() *cobra.Command {
 				return nil
 			}
 			for _, d := range devs {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", d.Hostname, d.Address, d.Interface)
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", d.Hostname, d.Address, d.Interface, d.DeviceType)
 			}
 			return nil
 		},
@@ -36,35 +36,59 @@ func newDevicesCommand() *cobra.Command {
 }
 
 type discoveredDevice struct {
-	Hostname  string
-	Address   string
-	Interface string
+	Hostname   string
+	Address    string
+	Interface  string
+	DeviceType string
 }
 
 func discoverDevices(ctx context.Context) ([]discoveredDevice, error) {
-	cmd := exec.CommandContext(ctx, "avahi-browse", "-rt", "_workstation._tcp")
+	cmd := exec.CommandContext(ctx, "avahi-browse", "-rtp", "_wendyos._tcp")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("avahi-browse failed: %w", err)
 	}
 	var result []discoveredDevice
 	scanner := bufio.NewScanner(bytes.NewReader(out))
-	var current discoveredDevice
+	var current *discoveredDevice
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(line, "=") {
-			current = discoveredDevice{}
-			parts := strings.Fields(line)
-			if len(parts) >= 7 {
-				current.Interface = parts[3]
-				current.Hostname = strings.TrimSuffix(parts[6], ".")
+		switch {
+		case strings.HasPrefix(line, "="):
+			if current != nil && current.Address != "" {
+				result = append(result, *current)
 			}
-			continue
+			current = &discoveredDevice{}
+			if fields := strings.Split(line, ";"); len(fields) >= 2 {
+				current.Interface = strings.TrimSpace(strings.TrimPrefix(fields[1], ":"))
+			}
+		case current != nil && strings.Contains(line, "hostname ="):
+			host := strings.TrimSpace(strings.TrimPrefix(line, "\thostname = "))
+			host = strings.Trim(host, "[]")
+			host = strings.TrimSuffix(host, ".")
+			current.Hostname = host
+		case current != nil && strings.Contains(line, "address ="):
+			addr := strings.TrimSpace(strings.TrimPrefix(line, "\taddress = "))
+			addr = strings.Trim(addr, "[]")
+			current.Address = addr
+		case current != nil && strings.Contains(line, "txt ="):
+			txt := strings.TrimSpace(strings.TrimPrefix(line, "\ttxt = "))
+			txt = strings.TrimPrefix(txt, "[")
+			txt = strings.TrimSuffix(txt, "]")
+			if txt == "" {
+				continue
+			}
+			entries := strings.Split(txt, "\",\"")
+			for _, entry := range entries {
+				entry = strings.Trim(entry, "\"")
+				if strings.HasPrefix(entry, "device=") {
+					current.DeviceType = strings.TrimPrefix(entry, "device=")
+				}
+			}
 		}
-		if strings.Contains(line, "address =") {
-			current.Address = strings.TrimSpace(strings.TrimPrefix(line, "\taddress = "))
-			result = append(result, current)
-		}
+	}
+	if current != nil && current.Address != "" {
+		result = append(result, *current)
 	}
 	return result, nil
 }

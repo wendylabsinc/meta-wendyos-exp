@@ -10,19 +10,25 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/progress"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
 )
 
 const (
-	outDirName = "out"
+	outDirName          = "out"
+	hostnameMarkerDir   = "wendy"
+	hostnameMarkerFile  = "hostname.txt"
+	hostnameMarkerPerms = 0o644
 )
 
 type deviceSpec struct {
@@ -45,15 +51,17 @@ func newOSCommand() *cobra.Command {
 
 func newOSInstallCommand() *cobra.Command {
 	var (
-		rebuild   bool
-		deviceID  string
-		imagePath string
-		diskPath  string
+		rebuild       bool
+		deviceID      string
+		imagePath     string
+		diskPath      string
+		hostnameInput string
 	)
 
 	c := &cobra.Command{
-		Use:   "install",
-		Short: "Interactively build and flash a WendyOS image",
+		Use:          "install",
+		Short:        "Interactively build and flash a WendyOS image",
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 
@@ -65,7 +73,13 @@ func newOSInstallCommand() *cobra.Command {
 				return errors.New("no device selected")
 			}
 
-			resolvedImage, err := resolveImage(ctx, cmd, dev, rebuild, imagePath)
+			host, err := determineHostname(cmd, dev, hostnameInput)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Using hostname: %s\n", host)
+
+			resolvedImage, err := resolveImage(ctx, cmd, dev, rebuild, imagePath, host)
 			if err != nil {
 				return err
 			}
@@ -82,7 +96,7 @@ func newOSInstallCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return flashWithDD(ctx, cmd, resolvedImage, targetDrive.Path)
+				return flashWithDD(ctx, cmd, resolvedImage, targetDrive.Path, host, dev.Name)
 			case "script":
 				return runFlashScript(ctx, cmd, dev.ScriptPath)
 			default:
@@ -95,6 +109,7 @@ func newOSInstallCommand() *cobra.Command {
 	c.Flags().StringVar(&deviceID, "device", "", "device ID (pi0w2|pi5|orin-nano)")
 	c.Flags().StringVar(&imagePath, "image", "", "override image path to flash")
 	c.Flags().StringVar(&diskPath, "disk", "", "target disk (non-interactive)")
+	c.Flags().StringVar(&hostnameInput, "hostname", "", "device hostname (non-interactive)")
 	return c
 }
 
@@ -170,7 +185,76 @@ func deviceListItems() []listItem {
 	return items
 }
 
-func resolveImage(ctx context.Context, cmd *cobra.Command, dev *deviceSpec, rebuild bool, override string) (string, error) {
+func determineHostname(cmd *cobra.Command, dev *deviceSpec, override string) (string, error) {
+	defaultHost, err := normalizeHostname(defaultHostnameForDevice(dev))
+	if err != nil {
+		return "", err
+	}
+	if override != "" {
+		return normalizeHostname(override)
+	}
+	if !isTerminal(cmd.InOrStdin()) || !isTerminal(cmd.OutOrStdout()) {
+		return defaultHost, nil
+	}
+	model := newHostnameModel(fmt.Sprintf("Set hostname for %s", dev.Name), defaultHost)
+	if err := runBubbleTea(cmd, model); err != nil {
+		return "", err
+	}
+	if model.err != nil {
+		return "", model.err
+	}
+	value := strings.TrimSpace(model.value)
+	if value == "" {
+		return defaultHost, nil
+	}
+	return normalizeHostname(value)
+}
+
+func defaultHostnameForDevice(dev *deviceSpec) string {
+	base := fmt.Sprintf("wendyos-%s", strings.ToLower(dev.ID))
+	base = strings.ReplaceAll(base, "_", "-")
+	base = strings.ReplaceAll(base, " ", "-")
+	return base
+}
+
+func normalizeHostname(input string) (string, error) {
+	host := strings.TrimSpace(input)
+	if len(host) < 3 {
+		return "", errors.New("hostname must be at least 3 characters")
+	}
+	if len(host) > 253 {
+		return "", errors.New("hostname must be 253 characters or fewer")
+	}
+	for _, r := range host {
+		if unicode.IsSpace(r) {
+			return "", errors.New("hostname cannot contain whitespace")
+		}
+	}
+	lowered := strings.ToLower(host)
+	labels := strings.Split(lowered, ".")
+	if len(labels) == 0 {
+		return "", errors.New("invalid hostname")
+	}
+	for _, label := range labels {
+		if len(label) == 0 {
+			return "", errors.New("hostname labels cannot be empty")
+		}
+		if len(label) > 63 {
+			return "", errors.New("hostname labels must be 63 characters or fewer")
+		}
+		for i, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return "", fmt.Errorf("invalid character %q in hostname", r)
+			}
+			if (i == 0 || i == len(label)-1) && r == '-' {
+				return "", errors.New("hostname labels cannot start or end with a hyphen")
+			}
+		}
+	}
+	return lowered, nil
+}
+
+func resolveImage(ctx context.Context, cmd *cobra.Command, dev *deviceSpec, rebuild bool, override string, hostname string) (string, error) {
 	if override != "" {
 		path := override
 		if !filepath.IsAbs(path) {
@@ -180,28 +264,86 @@ func resolveImage(ctx context.Context, cmd *cobra.Command, dev *deviceSpec, rebu
 			return "", fmt.Errorf("image %s not found: %w", path, err)
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "Using provided image: %s\n", path)
+		if hostname != "" {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: custom hostname %q is not applied when using a pre-built image override.\n", hostname)
+		}
 		return path, nil
 	}
 	outPath := filepath.Join(projectRoot(), outDirName, dev.ImagePath)
-	if _, err := os.Stat(outPath); err == nil && !rebuild {
-		fmt.Fprintf(cmd.OutOrStdout(), "Using cached image: %s\n", outPath)
-		return outPath, nil
+	metaPath := hostnameMetadataPath(dev.ID)
+	hostMatchesCache := false
+	if hostname != "" {
+		if cached, err := readHostnameMetadata(metaPath); err == nil {
+			if cached == hostname {
+				hostMatchesCache = true
+			}
+		}
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Building WendyOS for %s...\n", dev.Name)
-	if err := runMake(ctx, cmd, dev.ID); err != nil {
+	if _, err := os.Stat(outPath); err == nil && !rebuild {
+		if hostMatchesCache {
+			fmt.Fprintf(cmd.OutOrStdout(), "Using cached image: %s (hostname %s)\n", outPath, hostname)
+			return outPath, nil
+		}
+		if hostname != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "Cached image found at %s, but hostname differs; rebuilding...\n", outPath)
+			rebuild = true
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(), "Using cached image: %s\n", outPath)
+			return outPath, nil
+		}
+	}
+
+	if !rebuild {
+		// No cached image; fall through to build
+		fmt.Fprintf(cmd.OutOrStdout(), "No cached image detected; building WendyOS for %s with hostname %s...\n", dev.Name, hostname)
+	} else {
+		fmt.Fprintf(cmd.OutOrStdout(), "Building WendyOS for %s with hostname %s...\n", dev.Name, hostname)
+	}
+
+	if err := runMake(ctx, cmd, dev.ID, hostname); err != nil {
 		return "", err
 	}
 	if _, err := os.Stat(outPath); err != nil {
 		return "", fmt.Errorf("expected image at %s after build", outPath)
 	}
+	if hostname != "" {
+		if err := writeHostnameMetadata(metaPath, hostname); err != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to persist hostname metadata: %v\n", err)
+		}
+	}
 	return outPath, nil
 }
 
-func runMake(ctx context.Context, cmd *cobra.Command, deviceID string) error {
+func hostnameMetadataPath(deviceID string) string {
+	filename := fmt.Sprintf(".hostname-%s", strings.ReplaceAll(deviceID, string(os.PathSeparator), "_"))
+	return filepath.Join(projectRoot(), outDirName, filename)
+}
+
+func readHostnameMetadata(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+func writeHostnameMetadata(path, hostname string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(hostname+"\n"), 0o644)
+}
+
+func runMake(ctx context.Context, cmd *cobra.Command, deviceID, hostname string) error {
 	makeCmd := exec.CommandContext(ctx, "make", "build", fmt.Sprintf("DEVICE=%s", deviceID))
 	makeCmd.Dir = projectRoot()
 	makeCmd.Stdout = cmd.OutOrStdout()
 	makeCmd.Stderr = cmd.ErrOrStderr()
+	env := os.Environ()
+	if hostname != "" {
+		env = append(env, fmt.Sprintf("WENDY_HOSTNAME=%s", hostname))
+	}
+	makeCmd.Env = env
 	return makeCmd.Run()
 }
 
@@ -218,6 +360,7 @@ func resolveDrive(cmd *cobra.Command, override string) (*drive, error) {
 		return nil, err
 	}
 	if len(drives) == 0 {
+		showNoDrivesMessage(cmd)
 		return nil, errors.New("no removable drives detected")
 	}
 	items := make([]listItem, 0, len(drives))
@@ -256,7 +399,7 @@ func requireSudo(cmd *cobra.Command) error {
 	return sudo.Run()
 }
 
-func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevice string) error {
+func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevice, hostname, deviceName string) error {
 	fullPath := imagePath
 	if !filepath.IsAbs(fullPath) {
 		fullPath = filepath.Join(projectRoot(), outDirName, imagePath)
@@ -319,11 +462,183 @@ func flashWithDD(ctx context.Context, cmd *cobra.Command, imagePath, targetDevic
 		return err
 	}
 
+	if err := injectHostnameMarker(ctx, cmd, targetDevice, hostname); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to stage hostname for first boot: %v\n", err)
+	}
+
 	if err := ejectDrive(ctx, cmd, targetDevice); err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to eject drive: %v\n", err)
+	} else {
+		fmt.Fprintf(cmd.OutOrStdout(), "Disk is ejected. Ready for putting it in your %s! 🎉\n", deviceName)
 	}
 
 	return nil
+}
+
+func injectHostnameMarker(ctx context.Context, cmd *cobra.Command, devicePath, hostname string) error {
+	if hostname == "" {
+		return nil
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), "Staging hostname for first boot...")
+	switch runtime.GOOS {
+	case "darwin":
+		return injectHostnameDarwin(ctx, devicePath, hostname)
+	case "linux":
+		return injectHostnameLinux(ctx, devicePath, hostname)
+	default:
+		return fmt.Errorf("hostname staging unsupported on %s", runtime.GOOS)
+	}
+}
+
+func injectHostnameDarwin(ctx context.Context, devicePath, hostname string) error {
+	partition, err := findDarwinBootPartition(ctx, devicePath)
+	if err != nil {
+		return err
+	}
+	mountPoint, alreadyMounted, err := ensureDarwinMount(ctx, partition)
+	if err != nil {
+		return err
+	}
+	if !alreadyMounted {
+		defer exec.CommandContext(ctx, "sudo", "diskutil", "unmount", partition).Run()
+	}
+	if err := stageHostnameAtPath(mountPoint, hostname); err != nil {
+		return err
+	}
+	if !alreadyMounted {
+		if out, err := exec.CommandContext(ctx, "sudo", "diskutil", "unmount", partition).CombinedOutput(); err != nil {
+			return fmt.Errorf("diskutil unmount %s: %v: %s", partition, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+func findDarwinBootPartition(ctx context.Context, devicePath string) (string, error) {
+	out, err := exec.CommandContext(ctx, "diskutil", "list", devicePath).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("diskutil list %s: %v: %s", devicePath, err, strings.TrimSpace(string(out)))
+	}
+	re := regexp.MustCompile(`disk[0-9]+s[0-9]+`)
+	matches := re.FindAllString(string(out), -1)
+	if len(matches) == 0 {
+		return "", fmt.Errorf("no partitions detected on %s", devicePath)
+	}
+	base := strings.TrimPrefix(devicePath, "/dev/")
+	base = strings.TrimPrefix(base, "r")
+	for _, m := range matches {
+		if strings.HasPrefix(m, base) && strings.HasSuffix(m, "s1") {
+			return "/dev/" + m, nil
+		}
+	}
+	for _, m := range matches {
+		if strings.HasPrefix(m, base) {
+			return "/dev/" + m, nil
+		}
+	}
+	return "/dev/" + matches[0], nil
+}
+
+func ensureDarwinMount(ctx context.Context, partition string) (string, bool, error) {
+	mountPoint, err := darwinMountPoint(ctx, partition)
+	if err != nil {
+		return "", false, err
+	}
+	if mountPoint != "" {
+		return mountPoint, true, nil
+	}
+	if out, err := exec.CommandContext(ctx, "sudo", "diskutil", "mount", partition).CombinedOutput(); err != nil {
+		return "", false, fmt.Errorf("diskutil mount %s: %v: %s", partition, err, strings.TrimSpace(string(out)))
+	}
+	mountPoint, err = darwinMountPoint(ctx, partition)
+	if err != nil {
+		return "", false, err
+	}
+	if mountPoint == "" {
+		return "", false, fmt.Errorf("diskutil mount %s succeeded but mount point unavailable", partition)
+	}
+	return mountPoint, false, nil
+}
+
+func darwinMountPoint(ctx context.Context, partition string) (string, error) {
+	out, err := exec.CommandContext(ctx, "diskutil", "info", partition).Output()
+	if err != nil {
+		return "", err
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "Mount Point:") {
+			mp := strings.TrimSpace(strings.TrimPrefix(line, "Mount Point:"))
+			if mp == "" || mp == "Not mounted" || mp == "-" || mp == "(null)" {
+				return "", nil
+			}
+			return mp, nil
+		}
+	}
+	return "", nil
+}
+
+func injectHostnameLinux(ctx context.Context, devicePath, hostname string) error {
+	partition, err := findLinuxBootPartition(ctx, devicePath)
+	if err != nil {
+		return err
+	}
+	mountPoint, err := os.MkdirTemp("", "wendy-hostname-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(mountPoint)
+
+	if out, err := exec.CommandContext(ctx, "sudo", "mount", partition, mountPoint).CombinedOutput(); err != nil {
+		return fmt.Errorf("mount %s: %v: %s", partition, err, strings.TrimSpace(string(out)))
+	}
+	defer exec.CommandContext(ctx, "sudo", "umount", mountPoint).Run()
+
+	if err := stageHostnameAtPath(mountPoint, hostname); err != nil {
+		return err
+	}
+	if out, err := exec.CommandContext(ctx, "sudo", "sync").CombinedOutput(); err != nil {
+		return fmt.Errorf("sync failed: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func findLinuxBootPartition(ctx context.Context, devicePath string) (string, error) {
+	out, err := exec.CommandContext(ctx, "lsblk", "-ln", "-o", "PATH,TYPE", devicePath).Output()
+	if err != nil {
+		return "", fmt.Errorf("lsblk %s: %v", devicePath, err)
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		if fields[1] == "part" {
+			return fields[0], nil
+		}
+	}
+	base := filepath.Base(devicePath)
+	var candidate string
+	switch {
+	case strings.HasPrefix(base, "mmcblk"), strings.HasPrefix(base, "nvme"):
+		candidate = devicePath + "p1"
+	default:
+		candidate = devicePath + "1"
+	}
+	if _, err := os.Stat(candidate); err == nil {
+		return candidate, nil
+	}
+	return "", fmt.Errorf("unable to locate boot partition for %s", devicePath)
+}
+
+func stageHostnameAtPath(basePath, hostname string) error {
+	targetDir := filepath.Join(basePath, hostnameMarkerDir)
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return err
+	}
+	markerPath := filepath.Join(targetDir, hostnameMarkerFile)
+	return os.WriteFile(markerPath, []byte(hostname+"\n"), hostnameMarkerPerms)
 }
 
 func runFlashScript(ctx context.Context, cmd *cobra.Command, script string) error {
@@ -370,6 +685,18 @@ func ejectDrive(ctx context.Context, cmd *cobra.Command, drive string) error {
 		fmt.Fprintf(cmd.OutOrStdout(), "Please safely remove %s manually.\n", drive)
 		return nil
 	}
+}
+
+func showNoDrivesMessage(cmd *cobra.Command) {
+	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("208"))
+	textStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+
+	fmt.Fprintln(cmd.OutOrStdout())
+	fmt.Fprintln(cmd.OutOrStdout(), titleStyle.Render("No removable drives detected"))
+	fmt.Fprintln(cmd.OutOrStdout())
+	fmt.Fprintln(cmd.OutOrStdout(), textStyle.Render("Please insert an SD card or USB drive and try again."))
+	fmt.Fprintln(cmd.OutOrStdout(), textStyle.Render("You can also specify a disk manually with --disk /dev/sdX"))
+	fmt.Fprintln(cmd.OutOrStdout())
 }
 
 // ---------- Bubble Tea helpers ----------
@@ -435,6 +762,67 @@ func (m *selectionModel) View() string {
 	return m.list.View()
 }
 
+type hostnameModel struct {
+	prompt       string
+	input        textinput.Model
+	value        string
+	defaultValue string
+	err          error
+}
+
+func newHostnameModel(prompt, initial string) *hostnameModel {
+	ti := textinput.New()
+	ti.Placeholder = initial
+	ti.SetValue(initial)
+	ti.CursorEnd()
+	ti.CharLimit = 253
+	ti.Prompt = ""
+	ti.Width = maxInt(len(initial)+4, 24)
+	return &hostnameModel{
+		prompt:       prompt,
+		input:        ti,
+		value:        initial,
+		defaultValue: initial,
+	}
+}
+
+func (m *hostnameModel) Init() tea.Cmd {
+	return textinput.Blink
+}
+
+func (m *hostnameModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "enter":
+			m.value = strings.TrimSpace(m.input.Value())
+			if m.value == "" {
+				m.value = m.defaultValue
+			}
+			return m, tea.Quit
+		case "ctrl+c", "esc":
+			m.err = errors.New("hostname selection cancelled")
+			return m, tea.Quit
+		}
+	}
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	return m, cmd
+}
+
+func (m *hostnameModel) View() string {
+	title := lipgloss.NewStyle().Bold(true).Render(m.prompt)
+	help := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("(enter to confirm, esc to cancel)")
+	return fmt.Sprintf("\n%s\n\n%s\n\n%s\n", title, m.input.View(), help)
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 func runBubbleTea(cmd *cobra.Command, model tea.Model) error {
 	program := tea.NewProgram(model)
 	if _, err := program.Run(); err != nil {
@@ -496,6 +884,10 @@ func (m *flashModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case progressDoneMsg:
 		cmd := m.progress.SetPercent(1)
 		return m, tea.Batch(cmd, tea.Quit)
+	case progress.FrameMsg:
+		progressModel, cmd := m.progress.Update(msg)
+		m.progress = progressModel.(progress.Model)
+		return m, cmd
 	default:
 		return m, waitForUpdate(m.updates)
 	}

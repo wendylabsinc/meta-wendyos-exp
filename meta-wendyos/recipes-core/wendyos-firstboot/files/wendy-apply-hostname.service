@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply WendyOS hostname from boot marker
+ConditionPathExistsGlob=/boot*/wendy/hostname.txt
+After=local-fs.target
+Before=network.target avahi-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/wendy/apply-hostname.sh
+
+[Install]
+WantedBy=multi-user.target

@@ -35,4 +35,8 @@ ln -s $G/functions/rndis.usb0 $G/configs/c.1/
 echo "$UDC" > $G/UDC || true
 
 # Bring up gadget interface if present (name varies by host)
-ip link set dev usb0 up 2>/dev/null || true
+if ip link show usb0 >/dev/null 2>&1; then
+  ip addr flush dev usb0 || true
+  ip addr add 10.88.0.1/24 dev usb0 || true
+  ip link set dev usb0 up || true
+fi

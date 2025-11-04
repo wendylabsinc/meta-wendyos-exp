@@ -31,10 +31,12 @@ go run ./tools/wendy os install --rebuild
 
 # Non-interactive example (prebuilt image + known disk)
 go run ./tools/wendy os install \
-  --device pi5 --image ./out/wendyos-pi5.img.gz --disk /dev/sdX
+  --device pi5 --hostname lab-console \
+  --image ./out/wendyos-pi5.img.gz --disk /dev/sdX
 ```
 
 During flashing on macOS/Linux the CLI requests `sudo` so `dd` can write raw blocks. Windows flashing is not supported because the workflow relies on Unix utilities.
+When run interactively, the installer prompts for a hostname (defaulting to `wendyos-<device>`); supply `--hostname` to skip the prompt. The selected name is dropped onto the device’s boot partition and applied automatically on first boot, so cached images can be reused without a rebuild.
 
 Supporting commands:
 
@@ -46,6 +48,8 @@ go run ./tools/wendy disks list --all  # include internal disks
 
 The CLI tool provides:
 - Interactive device selection with build status
+- Hostname prompt with sane defaults (e.g. `wendyos-pi5`) and validation
+- First-boot hostname staging (no rebuild required to change the device name)
 - Real-time build log streaming (last 100 lines)
 - Automatic external drive detection (USB, SD cards, NVMe)
 - Progress indicators for flashing
@@ -93,13 +97,13 @@ The agent is baked into the Yocto image via the `wendy-agent` recipe; it launche
 
 ## Defaults (customizable)
 
-Hostname: `wendyos-device`
+Hostname: `wendyos-device` (Yocto default; the installer suggests `wendyos-<device>` but you can override)
 
 SSH user: `wendy`
 
 SSH password: `wendydarling`
 
-Services: openssh, avahi-daemon (so wendyos-device.local resolves), rsync, containerd + nerdctl, uv, wendy-agent (gRPC), usb gadget (where hardware supports a UDC).
+Services: openssh, avahi-daemon (so wendyos-device.local resolves), rsync, containerd + nerdctl, uv, wendy-agent (gRPC), wendy-apply-hostname (first boot), usb gadget (where hardware supports a UDC).
 
 USB gadget mode is enabled only when the hardware exposes a UDC (Pi Zero 2 W micro‑USB; Pi 5 USB‑C OTG; Jetson via XUDC).
 
