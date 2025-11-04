@@ -17,7 +17,6 @@ IMAGE_INSTALL:append = " \
     grpc \
     python3-grpcio python3-grpcio-tools \
     uv \
-    wendyos-banner \
     wendy-agent \
     wendyos-firstboot \
 "
